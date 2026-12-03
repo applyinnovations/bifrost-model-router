@@ -393,21 +393,24 @@
               ''
                 for pipeline in ${./.tekton}/*.yaml; do
                   yq -e '.metadata.annotations."pipelinesascode.tekton.dev/target-namespace" == "tekton-buildkit"' "$pipeline" >/dev/null
-                  # Only the standard v1 Tasks, and no shared Nix store.
+                  # Only the standard v1 Tasks, no shared Nix store, no source PVC, and local-nvme only for transfer PVCs.
                   yq -e '[(.spec.pipelineSpec.tasks[], (.spec.pipelineSpec.finally // [])[]) | .taskRef.params[] | select(.name == "name") | .value | select(test("-v1$") | not)] | length == 0' "$pipeline" >/dev/null
-                  yq -e '[.spec.workspaces[] | select(.name == "nix-store")] | length == 0' "$pipeline" >/dev/null
+                  yq -e '[.spec.workspaces[] | select(.name == "nix-store" or .name == "source")] | length == 0' "$pipeline" >/dev/null
+                  yq -e '[.spec.workspaces[] | select(has("volumeClaimTemplate")) | .volumeClaimTemplate.spec.storageClassName] | all_c(. == "local-nvme")' "$pipeline" >/dev/null
                   # Pull request and comment runs never publish to the shared Nix cache.
                   if yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-event" | test("pull_request|comment")' "$pipeline" >/dev/null 2>&1; then
                     yq -e '[(.spec.pipelineSpec.finally // [])[] | select(.name == "publish-cache") | select((.when // []) | any_c(.input == "{{ event_type }}" and .operator == "in" and (.values | sort | join(",")) == "incoming,push") | not)] | length == 0' "$pipeline" >/dev/null
                   fi
-                  # Sandboxed Nix runs only inside a pod user namespace.
+                  # Sandboxed Nix runs only inside a pod user namespace and uses clone mode.
                   for task in $(yq -r '.spec.pipelineSpec.tasks[] | select(.taskRef.params[] | select(.name == "name" and .value == "nix-v1")) | .name' "$pipeline"); do
                     task="$task" yq -e '.spec.taskRunSpecs[] | select(.pipelineTaskName == strenv(task)) | .podTemplate.hostUsers == false' "$pipeline" >/dev/null
+                    task="$task" yq -e '.spec.pipelineSpec.tasks[] | select(.name == strenv(task)) | .params[] | select(.name == "URL") | .value != ""' "$pipeline" >/dev/null
+                    task="$task" yq -e '.spec.pipelineSpec.tasks[] | select(.name == strenv(task)) | .params[] | select(.name == "REVISION") | .value == "$(params.revision)"' "$pipeline" >/dev/null
                   done
                 done
                 pipeline=${./.tekton/bifrost-model-router-images.yaml}
                 ghcr_tags="$(yq -r '.spec.pipelineSpec.tasks[] | select(.name == "publish-ghcr") | .params[] | select(.name == "EXTRA_TAGS") | .value' "$pipeline")"
-                printf '%s\n' "$ghcr_tags" | rg -x -F 'sha-$(tasks.clone.results.COMMIT_SHA)' >/dev/null
+                printf '%s\n' "$ghcr_tags" | rg -x -F 'sha-$(params.revision)' >/dev/null
                 printf '%s\n' "$ghcr_tags" | rg -x -F 'main' >/dev/null
                 touch $out
               '';
