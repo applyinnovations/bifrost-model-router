@@ -1,6 +1,8 @@
 # Pushes to main: every flake check and the image build in one sandboxed Nix
-# pod with no credentials, then credential-only publish Tasks push the OCI
-# archive to the internal registry (Flux deploys `main`) and to GHCR.
+# pod (nix-v1 clone mode on pod-local executable emptyDir; basic-auth mounted
+# only in nix-v1's central clone step) with no publishing credentials, then
+# credential-only publish Tasks push the OCI archive to the internal registry
+# (Flux deploys `main`) and to GHCR.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -56,41 +58,15 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: source
       - name: basic-auth
       - name: artifacts
       - name: nix-cache-export
       - name: docker-config
       - name: ghcr-docker-config
     tasks:
-      - name: clone
-        taskRef:
-          resolver: cluster
-          params:
-            - name: kind
-              value: task
-            - name: name
-              value: git-clone-v1
-            - name: namespace
-              value: tekton-pipelines
-        timeout: 10m
-        workspaces:
-          - name: output
-            workspace: source
-          - name: basic-auth
-            workspace: basic-auth
-        params:
-          - name: url
-            value: "$(params.repo_url)"
-          - name: revision
-            value: "$(params.revision)"
-          - name: expectedCommitSha
-            value: "$(params.revision)"
-
       # The image is one of the flake checks, so building it after them in the
       # same pod reuses this pod's store instead of substituting it again.
       - name: build
-        runAfter: ["clone"]
         taskRef:
           resolver: cluster
           params:
@@ -100,15 +76,19 @@ spec:
               value: nix-v1
             - name: namespace
               value: tekton-buildkit
-        timeout: 75m
+        timeout: 80m
         workspaces:
-          - name: source
-            workspace: source
+          - name: basic-auth
+            workspace: basic-auth
           - name: artifacts
             workspace: artifacts
           - name: nix-cache-export
             workspace: nix-cache-export
         params:
+          - name: URL
+            value: "$(params.repo_url)"
+          - name: REVISION
+            value: "$(params.revision)"
           - name: SCRIPT
             value: |
               nix flake check --no-update-lock-file --print-build-logs --max-jobs 2 --cores 4
@@ -137,7 +117,7 @@ spec:
           - name: IMAGE
             value: registry.xlab.now/bifrost-model-router
           - name: COMMIT_SHA
-            value: "$(tasks.clone.results.COMMIT_SHA)"
+            value: "$(params.revision)"
           - name: ARCHIVE_SHA256
             value: "$(tasks.build.results.ARCHIVE_SHA256)"
           - name: EXTRA_TAGS
@@ -167,12 +147,12 @@ spec:
           - name: IMAGE
             value: ghcr.io/applyinnovations/bifrost-model-router
           - name: COMMIT_SHA
-            value: "$(tasks.clone.results.COMMIT_SHA)"
+            value: "$(params.revision)"
           - name: ARCHIVE_SHA256
             value: "$(tasks.build.results.ARCHIVE_SHA256)"
           - name: EXTRA_TAGS
             value: |
-              sha-$(tasks.clone.results.COMMIT_SHA)
+              sha-$(params.revision)
               main
 
     # Push runs publish the store paths the build added to the shared Nix cache.
@@ -191,14 +171,6 @@ spec:
           - name: nix-cache-export
             workspace: nix-cache-export
   workspaces:
-    - name: source
-      volumeClaimTemplate:
-        spec:
-          accessModes: ["ReadWriteOnce"]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 4Gi
     - name: basic-auth
       secret:
         secretName: "{{ git_auth_secret }}"
@@ -207,7 +179,7 @@ spec:
       volumeClaimTemplate:
         spec:
           accessModes: ["ReadWriteOnce"]
-          storageClassName: scratch-local
+          storageClassName: local-nvme
           resources:
             requests:
               storage: 4Gi
@@ -216,7 +188,7 @@ spec:
       volumeClaimTemplate:
         spec:
           accessModes: ["ReadWriteOnce"]
-          storageClassName: scratch-local
+          storageClassName: local-nvme
           resources:
             requests:
               storage: 10Gi
